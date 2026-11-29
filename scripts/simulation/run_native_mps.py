@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 import yaml
+from src.shared.utils.storage import require_space, reserve_bytes
 
 
 def prepare_run(run_dir, config_dir, smoke_test=False):
@@ -141,17 +142,37 @@ def cleanup_run(processes, compose, run_dir, status):
     return not errors
 
 
+def wait_with_storage(process, run_dir, reserve, local_reserve):
+    """Stop via the launcher's finally/cleanup path before consuming the reserve."""
+    while process.poll() is None:
+        require_space(run_dir, reserve)
+        require_space("/tmp", local_reserve)
+        try:
+            return process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    return process.returncode
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke-test", action="store_true",
                         help="Two rounds, one Fog/two Edges, PGD training; changes only the run's config copy")
     parser.add_argument("--config-dir", type=Path, default=ROOT / "config")
     parser.add_argument("--run-dir", type=Path, help="New, unique output directory (used by the native batch runner)")
+    parser.add_argument("--artifact-cache", type=Path, help="Shared immutable dataset artifact cache")
+    parser.add_argument("--min-free-gib", type=float, default=10)
+    parser.add_argument("--min-local-free-gib", type=float, default=2)
     parser.add_argument("--workers", type=int, default=1, help="Concurrent Ray client workers (default: 1)")
     parser.add_argument("--tpm-image", default="panagiotispapadopoulos/zta-edge-node:latest")
     args = parser.parse_args()
     if not args.tpm_image.strip():
         parser.error("--tpm-image must not be empty; supply an image name directly or omit the option")
+    try:
+        reserve = reserve_bytes(args.min_free_gib)
+        local_reserve = reserve_bytes(args.min_local_free_gib)
+    except ValueError as exc:
+        parser.error(str(exc))
     def interrupted(signum, frame):
         raise KeyboardInterrupt("Native run interrupted")
     signal.signal(signal.SIGTERM, interrupted)
@@ -173,6 +194,10 @@ def main():
     run_name = run_dir.name
     if not re.fullmatch(r"[A-Za-z0-9_-]+", run_name):
         parser.error("run-dir name must contain only letters, numbers, underscores or hyphens")
+    require_space(run_dir, reserve)
+    require_space("/tmp", local_reserve)
+    if args.artifact_cache:
+        require_space(args.artifact_cache, reserve)
     run_dir.mkdir(parents=True)
     configs, topology = prepare_run(run_dir, args.config_dir.resolve(), args.smoke_test)
     total = sum(topology)
@@ -192,6 +217,11 @@ def main():
            "FLWR_DISABLE_UPDATE_CHECK": "1", "FLWR_TELEMETRY_ENABLED": "0",
            "RAY_USAGE_STATS_ENABLED": "0", "PYTORCH_ENABLE_MPS_FALLBACK": "0",
            "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+    env["ZTA_MIN_FREE_GIB"] = str(args.min_free_gib)
+    if args.artifact_cache:
+        env["ZTA_ARTIFACT_CACHE"] = str(args.artifact_cache.expanduser().resolve())
+    else:
+        env.pop("ZTA_ARTIFACT_CACHE", None)
     # Use an explicit, private SuperLink address: :local: can reuse a service
     # started earlier with another run's environment, even with a new FLWR_HOME.
     with socket.socket() as sock:
@@ -209,8 +239,12 @@ def main():
               "torch": torch.__version__, "tpm_project": project}
     try:
         with (run_dir / "prepare.log").open("w") as log:
-            subprocess.run([sys.executable, str(ROOT / "scripts/setup/build_artifacts.py")],
-                           cwd=run_dir, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+            builder = subprocess.Popen([sys.executable, "-u", str(ROOT / "scripts/setup/build_artifacts.py")],
+                           cwd=run_dir, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            processes.append(builder)
+            code = wait_with_storage(builder, run_dir, reserve, local_reserve)
+            if code:
+                raise RuntimeError(f"Artifact preparation exited {code}; inspect prepare.log")
         subprocess.run(compose + ["up", "-d", "--wait", "--wait-timeout", "120"], check=True)
         subprocess.run([sys.executable, str(ROOT / "scripts/setup/collect_ledgers.py")], cwd=run_dir, env=env, check=True)
         ledger_root = Path(env["ZTA_TPM_STATE_ROOT"])
@@ -234,7 +268,7 @@ def main():
                                    cwd=run_dir, env=env, stdout=run_log, stderr=subprocess.STDOUT, start_new_session=True)
             processes.append(run)
             print(f"Flower started. Progress: {run_dir / 'flower.log'}", flush=True)
-            if run.wait() != 0:
+            if wait_with_storage(run, run_dir, reserve, local_reserve) != 0:
                 raise RuntimeError("Flower failed; inspect flower.log and superlink.log")
         evidence = run_dir / "results" / run_name
         lifecycle = json.loads((evidence / "batch_lifecycle.json").read_text())

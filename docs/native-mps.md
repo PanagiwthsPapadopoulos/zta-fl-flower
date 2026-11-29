@@ -110,10 +110,11 @@ exclude earlier experiments or divide independent experiments among machines.
 Each experiment starts a fresh native launcher, Flower/Ray processes and TPM
 containers. This deliberately avoids retaining worker/GPU state between runs.
 Different topologies are supported because each experiment provisions its own
-TPMs. Raw data is symlinked, but derived artifacts are prepared separately for
-each run. Allow disk space for retained artifacts and checkpoints.
+TPMs. Raw data is symlinked. Native batches now share verified, immutable derived
+artifact sets through `artifact-cache/` beneath the storage root. Each run has
+its own config, TPM state, logs and results, and a symlink to its artifact set.
 
-The printed batch archive is `results/native_batch_archives/<session>/`. Its
+The printed batch archive for a new batch is `<storage-root>/results/native_batch_archives/<session>/`. Its
 `batch.json` stores the frozen configurations, settings, statuses, completed
 rounds and paths to the native runs. `attempts/<attempt>/` contains the config
 snapshot, status and `launcher.log`. Full native logs and results remain under
@@ -164,3 +165,95 @@ the cause; missing status alone does not establish that resources were never
 started. If the first experiment failed at that image check, no TPMs or training
 were started: retain the failed archive and start a new batch with the correct
 image. Resuming uses the frozen image setting, so it would reuse the empty value.
+
+
+## External storage and disk reserves
+
+`--storage-root` selects an **existing** directory (the repository root by
+default). The directory and, for `/Volumes/...`, its mounted volume must exist;
+the runner refuses to silently create a missing external mount. Use a filesystem
+that supports symlinks, file locks and atomic directory renames (APFS is suitable
+on macOS). Docker must be able to bind-mount the selected location.
+
+```bash
+mkdir -p "/Volumes/TrainingSSD/zta-fl"
+.venv/bin/python scripts/ops/batch_runs_mps.py \
+  --queue experiments_queue --workers 4 \
+  --storage-root "/Volumes/TrainingSSD/zta-fl"
+```
+
+Check the volume is mounted before the `mkdir` command. The runner stores new
+native run directories under `<storage-root>/runtime/native-mps/` and the shared
+cache under `<storage-root>/artifact-cache/`. New batch archives also go beneath
+that root. **Resuming an existing archive keeps that archive and its lock in place**;
+`--storage-root` redirects future runs and the cache, not historical run paths.
+No existing data is moved, copied, or deleted. The chosen root and thresholds are
+saved in `batch.json`; later resumes can omit them. Changing the root starts a
+separate cache. Workers, image, timeouts, and experiment configs remain frozen.
+
+Default reserves are `--min-free-gib 10` for the destination and
+`--min-local-free-gib 2` for `/tmp` and the existing batch archive filesystem.
+Checks run before attempts and periodically during preparation/training. The
+builder also checks estimated tensor write sizes **in addition** to the reserve
+before writing base tensors and partitions. Low space stops the queue through
+normal cleanup; a stopped attempt must be explicitly retried from round one.
+A preflight refusal leaves pending entries pending. Reserves must be finite and
+positive. They reduce exhaustion risk but cannot reserve space against other
+programs, sudden drive removal, or unbounded concurrent writes.
+
+Ray temporary files stay under local `/tmp`; raw CSVs remain at their configured
+source paths; Docker VM/image storage is managed separately. External storage
+does not eliminate the need for local free space. Old run artifacts are retained.
+The cache starts fresh; it does not import or delete legacy per-run artifact sets.
+
+### Cache correctness and retention
+
+Cache keys include raw-data content, loader/schema/pipeline provenance, seed,
+split fractions, leakage/SMOTE settings, client topology, dataset fraction,
+partition parameters, builder source hash and numerical library versions.
+Security attack settings that do not alter dataset preparation do not force a
+new copy. All required tensors and their manifest hashes are checked on reuse.
+Different seeds, preprocessing, topology or library versions never silently
+share a set. Train/validation/test and non-IID partition semantics are unchanged.
+
+Each key has an exclusive file lock. A miss builds in a private staging directory,
+validates the complete inventory, then atomically publishes it. Only then is the
+run linked to the cache. Published files are read-only, and the builder never
+rewrites a published set. Corrupt entries fail closed instead of replacing files
+that older runs may still use. Normal preparation interruption removes its
+staging directory; a hard kill can leave `.building-*` directories, which are
+never reused. Remove those only after confirming no builders are active.
+
+Do not delete or move cache entries while retaining run symlinks to them. Archive
+the cache alongside the runs (or materialize the links in an export). No automatic
+cache eviction is performed. Single-run users can opt in with `--artifact-cache /path/to/cache`; they also receive the same disk reserve flags.
+
+### Recovering the disk-full batch from 26 November
+
+On the **original training Mac**, from the original checkout after pulling these
+changes, keep Docker running, stop any other native Flower/Ray runs, and free at
+least 2 GiB locally. The destination needs room for new unique artifact sets plus
+the 10 GiB reserve. Run:
+
+```bash
+.venv/bin/python scripts/ops/batch_runs_mps.py \
+  --resume results/native_batch_archives/20261126_114545_8654288b \
+  --retry-failed --recover-cleanup \
+  --storage-root "/Volumes/TrainingSSD/zta-fl"
+```
+
+Replace the example disk path with the existing destination. This preserves the
+11 successful entries, retries FGSM epsilon .05 / seed 123 from round one, then
+continues the 28 pending entries, retaining the saved four workers. The completed
+but collapsed gradient seed 123 remains SUCCESS and is not rerun automatically.
+
+`--recover-cleanup` addresses the failed attempt's missing `native_status.json`.
+It refuses recovery while native Flower/Ray processes are visible, checks the
+original generated Compose project, runs `docker compose down` only for that
+project, and verifies that no project containers remain. It then records new
+cleanup evidence (never marks training successful). It does not trust old PIDs,
+kill unrelated processes, or bypass failed cleanup. It cannot run with `--dry-run`.
+If recovery cannot establish those facts, it stops with an explanation.
+
+The downloaded archive on another Mac contains absolute paths to the original
+machine; `--storage-root` is not a migration/rewriting tool for those paths.

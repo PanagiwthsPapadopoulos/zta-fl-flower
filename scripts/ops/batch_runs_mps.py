@@ -18,8 +18,56 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.ops.batch_runs import BatchError, completion_evidence, plan_queue, read_json
 from src.shared.utils.simulation_lifecycle import atomic_json, stamp
+from src.shared.utils.storage import require_space, reserve_bytes, storage_root
 
-RETRYABLE = {"FAILED", "INCOMPLETE", "DEGRADED", "TIMEOUT", "CANCELLED", "INTERRUPTED"}
+RETRYABLE = {"FAILED", "INCOMPLETE", "DEGRADED", "TIMEOUT", "CANCELLED", "INTERRUPTED", "DISK_FULL"}
+
+
+def check_storage(root, session, settings):
+    destination = storage_root(settings.get("storage_root", root))
+    require_space(destination, reserve_bytes(settings.get("min_free_gib", 10)))
+    require_space(session, reserve_bytes(settings.get("min_local_free_gib", 2)))
+    require_space("/tmp", reserve_bytes(settings.get("min_local_free_gib", 2)))
+    return destination
+
+
+def recover_cleanup(session, state):
+    """Recover missing shutdown evidence without trusting stale PIDs or killing processes."""
+    unresolved = [e for e in state["runs"] if e.get("run_dir") and e["status"] != "SUCCESS"
+                  and ("cleanup_errors" not in read_json(Path(e["run_dir"]) / "native_status.json")
+                       or read_json(Path(e["run_dir"]) / "native_status.json").get("cleanup_errors"))]
+    if not unresolved:
+        return
+    processes = subprocess.run(["ps", "-axo", "pid=,command="], check=True,
+                               capture_output=True, text=True, timeout=15).stdout
+    markers = ("run_native_mps.py", "flower-superlink", "flower-server-app", "flwr-serverapp",
+               "flwr run", "ray::", "raylet", "gcs_server")
+    if any(marker in processes for marker in markers):
+        raise BatchError("Cleanup recovery requires native Flower/Ray training to be stopped first; "
+                         "active training processes were found. No processes were killed.")
+    for entry in unresolved:
+        run = Path(entry["run_dir"])
+        compose_path = run / "compose.yaml"
+        if not compose_path.is_file():
+            raise BatchError(f"Cannot verify cleanup without the original compose file: {compose_path}")
+        project = "zta-mps-" + run.name.rsplit("_", 1)[1]
+        compose_data = yaml.safe_load(compose_path.read_text())
+        if compose_data.get("name") != project or not project.startswith("zta-mps-"):
+            raise BatchError(f"Unexpected Compose project in {compose_path}")
+        subprocess.run(["docker", "compose", "-p", project, "-f", str(compose_path), "down"],
+                       check=True, timeout=90)
+        remaining = subprocess.run(["docker", "ps", "-aq", "--filter",
+                                    f"label=com.docker.compose.project={project}"],
+                                   check=True, capture_output=True, text=True, timeout=15)
+        if remaining.stdout.strip():
+            raise BatchError(f"Containers still exist for {project}; cleanup is not confirmed")
+        previous = read_json(run / "native_status.json")
+        # Keep failed/completed status separate from the newly observed cleanup evidence.
+        atomic_json(run / "native_status.json", {**previous,
+                    "status": previous.get("status", "FAILED"), "run_dir": str(run),
+                    "cleanup_errors": [], "cleanup_recovered_at": stamp(),
+                    "cleanup_recovery": "No native Flower/Ray processes; compose down; no project containers",
+                    "previous_cleanup_errors": previous.get("cleanup_errors")})
 
 
 def stop_launcher(child, grace):
@@ -47,6 +95,9 @@ def run_one(root, folder, entry, settings, cancelled, update):
     command = [sys.executable, "-u", "-B", str(root / "scripts/simulation/run_native_mps.py"),
                "--config-dir", str(config_dir), "--run-dir", str(run_dir),
                "--workers", str(settings["workers"]), "--tpm-image", settings["tpm_image"]]
+    command += ["--artifact-cache", str(Path(settings.get("storage_root", root)) / "artifact-cache"),
+                "--min-free-gib", str(settings.get("min_free_gib", 10)),
+                "--min-local-free-gib", str(settings.get("min_local_free_gib", 2))]
     if settings["smoke_test"]:
         command.append("--smoke-test")
     deadline = time.monotonic() + settings["run_timeout"]
@@ -56,7 +107,16 @@ def run_one(root, folder, entry, settings, cancelled, update):
         update(launcher_pid=child.pid)
         try:
             best = -1
+            next_disk_check = 0
             while child.poll() is None:
+                if time.monotonic() >= next_disk_check:
+                    try:
+                        check_storage(root, folder, settings)
+                    except (OSError, ValueError) as exc:
+                        interrupted = "DISK_FULL"
+                        disk_reason = str(exc)
+                        break
+                    next_disk_check = time.monotonic() + 10
                 if cancelled():
                     interrupted = "CANCELLED"
                     break
@@ -79,7 +139,7 @@ def run_one(root, folder, entry, settings, cancelled, update):
         raise BatchError(f"Cleanup not confirmed: {status.get('cleanup_errors', 'missing cleanup evidence')}; "
                          f"inspect {run_dir / 'native_status.json'}")
     if interrupted:
-        return interrupted, "Native launcher stopped and cleanup completed"
+        return interrupted, disk_reason if interrupted == "DISK_FULL" else "Native launcher stopped and cleanup completed"
     if child.returncode != 0 or status.get("status") != "COMPLETED":
         return "FAILED", status.get("error", f"Native launcher exited {child.returncode}")
     target = 2 if settings["smoke_test"] else entry["target_rounds"]
@@ -101,11 +161,12 @@ def execute(root, session, state):
                 return 130
             if entry["status"] != "PENDING":
                 continue
+            destination = check_storage(root, session, state["settings"])
             attempt = f"native_{session.name}_{index + 1:03d}_{uuid.uuid4().hex[:8]}"
             folder = session / "attempts" / attempt
             folder.mkdir(parents=True)
             entry.update(status="RUNNING", attempt=attempt, started_at=stamp(), completed_round=-1,
-                         run_dir=str(root / "runtime/native-mps" / attempt))
+                         run_dir=str(destination / "runtime/native-mps" / attempt))
             def update(**values):
                 entry.update(values)
                 atomic_json(session / "batch.json", state)
@@ -162,6 +223,11 @@ def resume_state(session, retry_failed):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--storage-root", type=Path, help="Existing directory for new runs and shared artifacts; saved on resume")
+    parser.add_argument("--min-free-gib", type=float, help="Destination reserve (default: 10 GiB)")
+    parser.add_argument("--min-local-free-gib", type=float, help="Local /tmp and archive reserve (default: 2 GiB)")
+    parser.add_argument("--recover-cleanup", action="store_true",
+                        help="On resume, verify stopped native processes and remove only previous attempt TPM containers")
     parser.add_argument("--queue", type=Path, default=ROOT / "experiments_queue")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--tpm-image", default="panagiotispapadopoulos/zta-edge-node:latest")
@@ -178,7 +244,23 @@ def main(argv=None):
         parser.error("workers must fit this host; timeouts must be finite and positive")
     if args.retry_failed and not args.resume:
         parser.error("--retry-failed requires --resume")
+    if args.recover_cleanup and (not args.resume or args.dry_run):
+        parser.error("--recover-cleanup requires --resume and cannot be combined with --dry-run")
     try:
+        for value in (args.min_free_gib, args.min_local_free_gib):
+            if value is not None:
+                reserve_bytes(value)
+        destination = storage_root(args.storage_root) if args.storage_root else ROOT
+        def configure_storage(state):
+            settings = state["settings"]
+            if args.storage_root:
+                settings["storage_root"] = str(destination)
+            settings.setdefault("storage_root", str(ROOT))
+            for key, default in (("min_free_gib", 10), ("min_local_free_gib", 2)):
+                if getattr(args, key) is not None:
+                    settings[key] = getattr(args, key)
+                settings.setdefault(key, default)
+            return state
         if args.resume:
             session = args.resume.resolve()
         else:
@@ -188,12 +270,17 @@ def main(argv=None):
             settings = {key: getattr(args, key) for key in ("workers", "tpm_image", "run_timeout", "shutdown_timeout", "smoke_test")}
             state = {"version":1, "runtime":"native-mps", "created_at":stamp(), "queue":str(args.queue.resolve()),
                      "settings":settings, "runs":runs}
-            session = ROOT / "results/native_batch_archives" / (time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8])
+            session = destination / "results/native_batch_archives" / (time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8])
         if args.dry_run:
             if args.resume:
                 state = resume_state(session, args.retry_failed)
+            configure_storage(state)
             print(json.dumps(state, indent=2))
             return 0
+        if args.resume and not (session / "batch.json").is_file():
+            raise BatchError(f"Batch archive not found: {session}")
+        preliminary = configure_storage(read_json(session / "batch.json") if args.resume else state)
+        check_storage(ROOT, session, preliminary["settings"])
         session.mkdir(parents=True, exist_ok=True)
         with (session / ".lock").open("a") as lock:
             try:
@@ -201,11 +288,14 @@ def main(argv=None):
             except BlockingIOError:
                 raise BatchError("This batch is already running") from None
             if args.resume:
+                if args.recover_cleanup:
+                    recover_cleanup(session, read_json(session / "batch.json"))
                 state = resume_state(session, args.retry_failed)
+            configure_storage(state)
             atomic_json(session / "batch.json", state)
             print(f"Native batch archive: {session}", flush=True)
             return execute(ROOT, session, state)
-    except (BatchError, OSError, ValueError, KeyError) as exc:
+    except (BatchError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"Native batch stopped: {exc}", file=sys.stderr)
         return 2
 

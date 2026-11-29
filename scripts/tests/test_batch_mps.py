@@ -115,6 +115,7 @@ class NativeBatchTests(unittest.TestCase):
 from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument('--config-dir');p.add_argument('--run-dir');p.add_argument('--workers');p.add_argument('--tpm-image')
+p.add_argument('--artifact-cache');p.add_argument('--min-free-gib');p.add_argument('--min-local-free-gib')
 a=p.parse_args();r=Path(a.run_dir);e=r/'results'/r.name;e.mkdir(parents=True)
 (e/'batch_lifecycle.json').write_text(json.dumps({'attempt':r.name,'status':'COMPLETED'}))
 (e/'batch_progress.json').write_text(json.dumps({'attempt':r.name,'completed_round':2}))

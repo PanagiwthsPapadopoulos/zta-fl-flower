@@ -69,6 +69,13 @@ def _compile_base_artifacts(dataset_name, dataset_path, num_classes, random_seed
     for name, targets in (("train_before_smote", y_train), ("val", y_val), ("test", y_test)):
         coverage[name] = class_counts(targets, num_classes)
 
+    if "ZTA_MIN_FREE_GIB" in os.environ:
+        from src.shared.utils.storage import require_space, reserve_bytes
+        train_rows = max(coverage["train_before_smote"].values()) * sum(
+            count > 0 for count in coverage["train_before_smote"].values()) if apply_smote else len(y_train)
+        planned = (train_rows + len(y_val) + len(y_test)) * (target_features * 4 + 8) + 3 * 65536
+        require_space(artifact_dir, reserve_bytes(os.environ["ZTA_MIN_FREE_GIB"]), planned)
+
     X_fit = X_raw if simulate_leakage else X_train
 
     scaler_pre = MinMaxScaler()
@@ -110,6 +117,11 @@ def _compile_base_artifacts(dataset_name, dataset_path, num_classes, random_seed
         "test": (pad_tensor(X_test_final), y_test)
     }
 
+    if "ZTA_MIN_FREE_GIB" in os.environ:
+        from src.shared.utils.storage import require_space, reserve_bytes
+        planned = sum(X.size * 4 + y.size * 8 + 65536 for X, y in splits_data.values())
+        require_space(artifact_dir, reserve_bytes(os.environ["ZTA_MIN_FREE_GIB"]), planned)
+
     for s_name, (X_data, y_data) in splits_data.items():
         X_tensor = torch.tensor(X_data, dtype=torch.float32)
         y_tensor = torch.tensor(y_data, dtype=torch.long)
@@ -123,9 +135,16 @@ def _compile_base_artifacts(dataset_name, dataset_path, num_classes, random_seed
     return X_train_tensor, y_train_tensor, split_counts, coverage, smote_neighbors
 
 
-def build_artifacts():
+def build_artifacts(config=None):
     try:
-        config = load_yaml_configs()
+        if config is None:
+            config = load_yaml_configs()
+            cache = os.environ.get("ZTA_ARTIFACT_CACHE")
+            if cache:
+                from src.shared.data.artifact_cache import prepare_cached_artifacts
+                from src.shared.utils.storage import reserve_bytes
+                return prepare_cached_artifacts(config, cache, build_artifacts,
+                    reserve_bytes(os.environ.get("ZTA_MIN_FREE_GIB", "10")))
 
         dataset_name = str(config["dataset"]).lower()
         dataset_path = str(config["dataset_path"])
@@ -230,6 +249,11 @@ def build_artifacts():
             seed=random_seed
         )
 
+        if "ZTA_MIN_FREE_GIB" in os.environ:
+            from src.shared.utils.storage import require_space, reserve_bytes
+            planned = sum(X.numel() * X.element_size() + y.numel() * y.element_size() + 65536
+                          for X, y in partitions)
+            require_space(artifact_dir, reserve_bytes(os.environ["ZTA_MIN_FREE_GIB"]), planned)
         for idx, (X_part, y_part) in enumerate(partitions):
             edge_file = os.path.join(artifact_dir, f"{artifact_prefix}_edge_{idx}.pt")
             torch.save((X_part, y_part, num_classes), edge_file)
@@ -246,4 +270,8 @@ def build_artifacts():
         sys.exit(1)  # Strictly forces Docker to return a failure code
 
 if __name__ == "__main__":
+    import signal
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt("Artifact preparation interrupted")
+    signal.signal(signal.SIGTERM, interrupted)
     build_artifacts()
