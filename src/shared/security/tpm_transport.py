@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 
 def container_transport_enabled():
@@ -43,13 +44,37 @@ def request_tpm(action, identity, **arguments):
     command = ["docker", "exec", "-i", "-e", "ZTA_TPM_CONTAINER_PREFIX=",
                "-e", "ZTA_INSECURE_MODE=false", f"{prefix}{fog}-{edge}",
                "python3", "-m", "src.shared.security.tpm_transport", str(fog), str(edge)]
-    try:
-        result = subprocess.run(command, input=json.dumps({"action": action, **arguments}, allow_nan=False),
-                                text=True, capture_output=True, check=True, timeout=60)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        detail = diagnostic_stderr(exc.stderr, arguments.values())
-        reason = f"exit {exc.returncode}" if isinstance(exc, subprocess.CalledProcessError) else "timeout after 60s"
-        raise RuntimeError(f"TPM {action} for edge_{fog}_{edge}: {reason}; stderr: {detail or '(empty)'}") from None
+    payload = json.dumps({"action": action, **arguments}, allow_nan=False)
+    delays = (0.5, 1.0, 2.0)
+    for attempt in range(len(delays) + 1):
+        try:
+            result = subprocess.run(command, input=payload, text=True,
+                                    capture_output=True, check=True, timeout=60)
+            break
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            detail = diagnostic_stderr(exc.stderr, arguments.values())
+            # Only retry Docker CLI connection establishment failures. Never replay
+            # an ambiguous timeout, a container-side error, or a failed quote.
+            stderr = exc.stderr or ""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            connection_failure = (
+                isinstance(exc, subprocess.CalledProcessError)
+                and exc.returncode == 1 and not exc.stdout
+                and bool(re.fullmatch(
+                    r"(?:Cannot connect to the Docker daemon at unix://[^\n]+\. "
+                    r"Is the docker daemon running\?\s*|"
+                    r"cannot connect to the Docker daemon\. Is 'docker daemon' running on this host\?: "
+                    r"dial unix [^\n]+: connect: connection refused\s*)", stderr))
+            )
+            if connection_failure and attempt < len(delays):
+                logging.getLogger(__name__).warning(
+                    "TPM %s for edge_%s_%s: Docker connection unavailable; retry %s/3 in %ss",
+                    action, fog, edge, attempt + 1, delays[attempt])
+                time.sleep(delays[attempt])
+                continue
+            reason = f"exit {exc.returncode}" if isinstance(exc, subprocess.CalledProcessError) else "timeout after 60s"
+            raise RuntimeError(f"TPM {action} for edge_{fog}_{edge}: {reason}; stderr: {detail or '(empty)'}") from None
     response = json.loads(result.stdout)
     if not isinstance(response, dict) or "result" not in response:
         raise ValueError("Invalid TPM container response")

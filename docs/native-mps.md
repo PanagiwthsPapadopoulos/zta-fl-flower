@@ -257,3 +257,19 @@ If recovery cannot establish those facts, it stops with an explanation.
 
 The downloaded archive on another Mac contains absolute paths to the original
 machine; `--storage-root` is not a migration/rewriting tool for those paths.
+
+### Transient Docker connection failures
+
+The native TPM transport retries recognized local Docker connection-establishment
+failures up to three times, waiting 0.5, 1 and 2 seconds. Each retry preserves the
+original request and normal attestation verification. Timeouts, partial output,
+container-side errors and invalid attestation responses are not retried. Exhausted
+retries fail closed through the existing error handling. Retry warnings are logged.
+
+Each experiment packages the current project when it starts. A transport update
+therefore applies to subsequent experiments without restarting a running batch;
+an already running experiment retains its packaged transport code. The model,
+training configuration and aggregation rules are unchanged. Earlier runs affected
+by transport failures retain their original results and should be flagged for
+review: a failed quote can trigger trust penalties and quarantine even when the
+batch reports successful completion.
