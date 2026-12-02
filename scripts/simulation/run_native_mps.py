@@ -206,8 +206,10 @@ def main():
     compose_file.write_text(yaml.safe_dump(tpm_compose(run_dir, topology, project, args.tpm_image), sort_keys=False))
     compose = ["docker", "compose", "-p", project, "-f", str(compose_file)]
     ray_tmp = tempfile.mkdtemp(prefix="zta-ray-", dir="/tmp")
-    env = {**os.environ, "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
-           "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1",
+    from src.shared.utils.native_ray_ports import bootstrap
+    native_bootstrap, ray_port_ceiling = bootstrap(run_dir)
+    env = {**os.environ, "ZTA_RAY_PORT_CEILING": str(ray_port_ceiling), "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+           "PYTHONPATH": str(native_bootstrap) + os.pathsep + str(ROOT), "PYTHONDONTWRITEBYTECODE": "1",
            "CONFIG_PATH": str(run_dir / "config"), "PROJECT_ROOT": str(run_dir),
            "TOTAL_EDGES": str(total), "ZTA_TIER": "cloud", "ZTA_GPU_AVAILABLE": "true",
            "ZTA_NATIVE_MPS": "1", "ZTA_INSECURE_MODE": "false",

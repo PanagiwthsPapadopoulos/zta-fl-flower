@@ -273,3 +273,21 @@ training configuration and aggregation rules are unchanged. Earlier runs affecte
 by transport failures retain their original results and should be flagged for
 review: a failed quote can trigger trust penalties and quarantine even when the
 batch reports successful completion.
+
+### Native Ray service ports
+
+The native launcher reads the macOS normal/high ephemeral-port boundaries and
+selects Ray cached service ports below both ranges. This prevents a startup race
+in Ray 2.51 where a port selected for the runtime-environment agent can be taken
+by the port-0 object manager before the agent binds. A private per-run Python
+startup hook installs this native-only workaround; Docker/NVIDIA and Apptainer
+launchers are unaffected. No model, seed, training or aggregation settings change.
+The workaround uses Ray's private Node port-selection API and should be retested
+when upgrading Ray. Startup fails if the OS has no suitable service-port range.
+
+To resume a stopped batch stored outside the repository, select its archive
+folder (the folder containing `batch.json`) and pass that path to `--resume`.
+Use `--retry-failed` to restart unsuccessful experiments from round one, and
+`--recover-cleanup` to verify stopped native processes and remove leftover TPMs
+from the affected attempt. Completed experiments and failed-attempt evidence are
+preserved. Recovery refuses to proceed while native Flower/Ray processes remain.
