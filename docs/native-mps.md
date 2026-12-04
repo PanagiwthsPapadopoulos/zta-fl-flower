@@ -291,3 +291,38 @@ Use `--retry-failed` to restart unsuccessful experiments from round one, and
 `--recover-cleanup` to verify stopped native processes and remove leftover TPMs
 from the affected attempt. Completed experiments and failed-attempt evidence are
 preserved. Recovery refuses to proceed while native Flower/Ray processes remain.
+
+
+## Phase-one execution fixes (2026-12-04)
+
+The first pass executes every configuration once. Low accuracy, constant rollback,
+SHAP rejection and quarantine alone do not request a retry or early stop. Retry an
+attempt when an implementation/runtime fault interrupted or compromised its execution;
+keep the original attempt and document the reason. A later phase investigates learning
+and architectural behaviour with separately documented implementation changes.
+A 15-round rollback cutoff is deliberately absent: observed runs began improving at
+rounds 17, 42 and 58.
+
+The native launcher now records a minimum TPM freshness allowance of **900 seconds
+(15 minutes)** in each new attempt's security YAML, including when a resumed batch
+contains a frozen 180-second configuration. A configured larger window is retained.
+The archived paper queue and default security YAML also use 900 seconds for future
+runs. This is an explicit runtime accommodation, not the paper's 60-second policy.
+It is not a guarantee against arbitrary slowdowns; watch the reported expiry reasons.
+Existing attempts and their metrics/configuration snapshots are never rewritten.
+
+Native macOS TPM calls resolve the Docker executable and use CPython's posix_spawn
+path, avoiding a fork of the multithreaded gRPC process. Connection retries remain
+limited to known failures before command execution; invalid quotes still fail closed.
+Rejected verification now logs the bounded, redacted verifier explanation.
+
+Shutdown ignores repeat SIGINT/SIGTERM while cleanup runs. It finds run-owned
+processes by the native PROJECT_ROOT environment and Ray's private log directory,
+including children in separate sessions, and terminates them before removing TPMs.
+If their shutdown cannot be verified, it keeps TPM containers and records cleanup
+failure. It never uses a blanket ray stop or kills processes belonging to another run.
+The triggering signal name is recorded for future interruption diagnostics.
+
+These fixes do not alter model layers, training updates, rollback, SHAP, client roles,
+or attack parameters. Global saved accuracy/F1 are clean-test metrics; matching the
+paper's evasion results still requires a separate global adversarial evaluation.

@@ -154,6 +154,23 @@ class NativeLauncherTests(unittest.TestCase):
                 self.assertFalse(launcher.cleanup_run([], ["docker"], Path(directory), {"status":"FAILED"}))
             self.assertIn("TPM shutdown", json.loads((Path(directory)/"native_status.json").read_text())["cleanup_errors"][0])
 
+    def test_frozen_freshness_is_raised_only_in_new_attempt_and_larger_value_is_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            config = base / "config"
+            config.mkdir()
+            for source in (ROOT / "config").glob("*.yaml"):
+                (config / source.name).write_bytes(source.read_bytes())
+            for previous, expected in ((180, 900), (1800, 1800)):
+                security = yaml.safe_load((config / "security.yaml").read_text())
+                security["tpm_freshness_window"] = previous
+                (config / "security.yaml").write_text(yaml.safe_dump(security))
+                run = base / f"run_{previous}"
+                run.mkdir()
+                values, _ = launcher.prepare_run(run, config)
+                self.assertEqual(values["security"]["tpm_freshness_window"], expected)
+                self.assertEqual(yaml.safe_load((config / "security.yaml").read_text())["tpm_freshness_window"], previous)
+
     def test_config_artifacts_and_containers_are_isolated(self):
         before = {p: p.read_bytes() for p in (ROOT / "config").glob("*.yaml")}
         with tempfile.TemporaryDirectory() as directory:
@@ -162,6 +179,7 @@ class NativeLauncherTests(unittest.TestCase):
             configs, topology = launcher.prepare_run(run, ROOT / "config", True)
             self.assertEqual(topology, [2])
             self.assertEqual(configs["training"]["num_rounds"], 2)
+            self.assertGreaterEqual(configs["security"]["tpm_freshness_window"], 900)
             self.assertTrue(Path(configs["training"]["dataset_path"]).is_symlink())
             self.assertTrue(Path(configs["training"]["dataset_path"]).is_relative_to(run))
             compose = launcher.tpm_compose(run, topology, "test-native", "test-image")

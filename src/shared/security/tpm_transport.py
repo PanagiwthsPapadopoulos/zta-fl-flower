@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import shutil
 import sys
 import time
 
@@ -44,12 +45,21 @@ def request_tpm(action, identity, **arguments):
     command = ["docker", "exec", "-i", "-e", "ZTA_TPM_CONTAINER_PREFIX=",
                "-e", "ZTA_INSECURE_MODE=false", f"{prefix}{fog}-{edge}",
                "python3", "-m", "src.shared.security.tpm_transport", str(fog), str(edge)]
+    # CPython 3.11 uses posix_spawn on macOS only with an absolute executable
+    # and close_fds=False. Avoid running inherited gRPC threads after fork.
+    spawn_options = {}
+    if sys.platform == "darwin":
+        executable = shutil.which(command[0])
+        if executable is None:
+            raise RuntimeError("Docker executable not found")
+        command[0] = executable
+        spawn_options["close_fds"] = False
     payload = json.dumps({"action": action, **arguments}, allow_nan=False)
     delays = (0.5, 1.0, 2.0)
     for attempt in range(len(delays) + 1):
         try:
             result = subprocess.run(command, input=payload, text=True,
-                                    capture_output=True, check=True, timeout=60)
+                                    capture_output=True, check=True, timeout=60, **spawn_options)
             break
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             detail = diagnostic_stderr(exc.stderr, arguments.values())
@@ -78,6 +88,10 @@ def request_tpm(action, identity, **arguments):
     response = json.loads(result.stdout)
     if not isinstance(response, dict) or "result" not in response:
         raise ValueError("Invalid TPM container response")
+    if action == "verify" and response["result"] is False:
+        logging.getLogger(__name__).warning(
+            "TPM verification rejected for edge_%s_%s: %s", fog, edge,
+            diagnostic_stderr(result.stderr, arguments.values()) or "no verifier detail")
     return response["result"]
 
 

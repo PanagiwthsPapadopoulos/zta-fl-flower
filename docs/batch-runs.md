@@ -2,7 +2,7 @@
 
 The batch runner boots one simulation environment and one Flower coordinator, then submits experiments one at a time. It uses Flower's run status to decide when to submit the next bundle, plus boot, preparation, stall, run and stop timeouts.
 
-There are no batch process inventories, PID-name checks, TPM health gates, source-fingerprint gates, workspace locks, stale-session gates. TPM attestation, SHAP, trust filtering and the training application's security policies remain enabled. The paper queue still contains all 100 clients and uses the 180-second TPM freshness window.
+There are no batch process inventories, PID-name checks, TPM health gates, source-fingerprint gates, workspace locks, stale-session gates. TPM attestation, SHAP, trust filtering and the training application's security policies remain enabled. The paper queue still contains all 100 clients and uses a documented 900-second TPM freshness window.
 
 For native Apple Silicon batches, use [the MPS batch runner](native-mps.md#sequential-mps-batches). The commands below remain the Docker/NVIDIA and Apptainer path.
 
@@ -128,7 +128,7 @@ Checked against the local nine-page article `notes/ZeroTrust_Agentic_Federated_L
 | Training | 100 rounds, 5 local epochs, batch 128, learning rate 0.001; CNN-LSTM; Adam implemented in source | VI.A, Implementation |
 | Topology / label skew | 100 agents, 10 fogs, 3 classes per agent | VI.A |
 | Preprocessing | SMOTE enabled, train/validation/test 70/15/15; 40-dimensional PCA implemented in source | VI.A |
-| Attestation / rollback | Freshness **180 seconds** (HPC latency allowance; paper: 60); rollback ratio 0.80 | VI.A and V.B |
+| Attestation / rollback | Freshness **900 seconds** (phase-one runtime allowance, increased from 180 on 2026-12-04; paper: 60); rollback ratio 0.80 | VI.A and V.B |
 | Trust policy | Source implements initial 0.7, reward 0.02, penalty ×0.5, threshold 0.6, 5 attestations, reset 0.65; these are not YAML keys | V.A |
 | SHAP | Background limit 100; existing GradientSHAP implementation | VI.A, SHAP Configuration |
 | Quantization | 8-bit transport and existing INT8 Edge inference enabled | VI.A; exact 475KB size is not established |

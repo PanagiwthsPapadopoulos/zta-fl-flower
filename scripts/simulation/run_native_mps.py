@@ -4,6 +4,7 @@ Usage: .venv/bin/python scripts/simulation/run_native_mps.py [--smoke-test]
 The existing Docker/Apptainer launchers and source configuration are untouched.
 """
 import argparse
+from contextlib import contextmanager
 from datetime import datetime
 import json
 import os
@@ -29,6 +30,10 @@ def prepare_run(run_dir, config_dir, smoke_test=False):
     from src.shared.data.artifact_manifest import partition_provenance
     configs = {name: yaml.safe_load((config_dir / f"{name}.yaml").read_text())
                for name in ("network", "training", "security")}
+    # Archived batches freeze their old YAML. Record the larger native allowance
+    # in each NEW attempt's config; never rewrite an earlier attempt's evidence.
+    configs["security"]["tpm_freshness_window"] = max(
+        int(configs["security"]["tpm_freshness_window"]), 900)
     if smoke_test:
         configs["network"].update(num_fogs=1, uniform_edges_per_fog=2, custom_fog_topology="[]")
         configs["training"].update(num_rounds=2, local_epochs=1, dataset_fraction=0.1)
@@ -116,9 +121,34 @@ def wait_superlink(process, address):
     raise TimeoutError("Native SuperLink did not become ready")
 
 
+@contextmanager
+def cleanup_signals():
+    """A second Ctrl+C/SIGTERM must not interrupt status writing or teardown."""
+    previous = {sig: signal.signal(sig, signal.SIG_IGN)
+                for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def cleanup_run(processes, compose, run_dir, status):
+    with cleanup_signals():
+        return _cleanup_run(processes, compose, run_dir, status)
+
+
+def _cleanup_run(processes, compose, run_dir, status):
     """Attempt every cleanup step and persist the outcome even if Docker fails."""
     errors = []
+    training_stopped = True
+    if status.get("ray_logs"):
+        try:
+            from src.shared.utils.native_processes import stop_run_processes
+            stop_run_processes(run_dir, status["ray_logs"])
+        except Exception as exc:
+            training_stopped = False
+            errors.append(f"native descendants: {exc}")
     for process in reversed(processes):
         try:
             stop_process(process)
@@ -131,6 +161,8 @@ def cleanup_run(processes, compose, run_dir, status):
     except Exception as exc:
         errors.append(f"TPM logs: {exc}")
     try:
+        if not training_stopped:
+            raise RuntimeError("Keeping TPM containers because training shutdown is unconfirmed")
         subprocess.run(compose + ["down"], check=True, timeout=60)
     except Exception as exc:
         errors.append(f"TPM shutdown: {exc}")
@@ -174,8 +206,9 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     def interrupted(signum, frame):
-        raise KeyboardInterrupt("Native run interrupted")
+        raise KeyboardInterrupt(f"Native run interrupted ({signal.Signals(signum).name})")
     signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
     if not 1 <= args.workers <= (os.cpu_count() or 1):
         parser.error("workers must be between 1 and the number of available CPU cores")
     if sys.platform != "darwin":

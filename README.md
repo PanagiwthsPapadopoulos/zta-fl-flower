@@ -110,3 +110,10 @@ The architecture, logic, and experimental design implemented here are derived fr
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+
+Phase-one reliability update (2026-12-04): future paper-queue runs use a documented
+15-minute TPM freshness allowance. Native cleanup now includes detached training
+processes; macOS TPM subprocesses avoid the unsafe fork path. Low accuracy and
+rollback do not automatically stop or retry an experiment. See the
+[native execution notes](docs/native-mps.md#phase-one-execution-fixes-2026-12-04).
