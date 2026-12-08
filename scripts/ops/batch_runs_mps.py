@@ -20,7 +20,28 @@ from scripts.ops.batch_runs import BatchError, completion_evidence, plan_queue, 
 from src.shared.utils.simulation_lifecycle import atomic_json, stamp
 from src.shared.utils.storage import require_space, reserve_bytes, storage_root
 
-RETRYABLE = {"FAILED", "INCOMPLETE", "DEGRADED", "TIMEOUT", "CANCELLED", "INTERRUPTED", "DISK_FULL"}
+RETRYABLE = {"FAILED", "INCOMPLETE", "DEGRADED", "TIMEOUT", "CANCELLED", "INTERRUPTED", "DISK_FULL", "STUCK"}
+
+
+def rolled_back_streak(run_dir, completed_round, limit):
+    """Require explicit rollback evidence for every completed round in the window."""
+    if limit <= 0 or completed_round < limit:
+        return False
+    try:
+        lines = (run_dir / "logs/cloud_server.jsonl").read_text().splitlines()
+    except FileNotFoundError:
+        return False
+    rounds = set()
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # The writer may not have finished its final line yet.
+        if isinstance(record, dict) and record.get("message") == "Global candidate rolled back":
+            number = record.get("round")
+            if type(number) is int:
+                rounds.add(number)
+    return all(number in rounds for number in range(completed_round - limit + 1, completed_round + 1))
 
 
 def check_storage(root, session, settings):
@@ -128,6 +149,12 @@ def run_one(root, folder, entry, settings, cancelled, update):
                 if isinstance(number, int) and number > best:
                     best = number
                     update(completed_round=number)
+                limit = settings.get("stuck_rounds", 0)
+                target = 2 if settings["smoke_test"] else entry["target_rounds"]
+                if type(number) is int and number < target and rolled_back_streak(run_dir, number, limit):
+                    interrupted = "STUCK"
+                    update(stuck_rounds=limit, stuck_at_round=number)
+                    break
                 time.sleep(1)
         finally:
             stop_launcher(child, settings["shutdown_timeout"])
@@ -139,6 +166,8 @@ def run_one(root, folder, entry, settings, cancelled, update):
         raise BatchError(f"Cleanup not confirmed: {status.get('cleanup_errors', 'missing cleanup evidence')}; "
                          f"inspect {run_dir / 'native_status.json'}")
     if interrupted:
+        if interrupted == "STUCK":
+            return "STUCK", f"{settings['stuck_rounds']} consecutive rolled-back rounds; cleanup confirmed"
         return interrupted, disk_reason if interrupted == "DISK_FULL" else "Native launcher stopped and cleanup completed"
     if child.returncode != 0 or status.get("status") != "COMPLETED":
         return "FAILED", status.get("error", f"Native launcher exited {child.returncode}")
@@ -180,7 +209,7 @@ def execute(root, session, state):
                 raise
             update(status=outcome, reason=reason, finished_at=stamp())
             print(f"{entry['name']}: {outcome} — {reason}", flush=True)
-            if outcome != "SUCCESS":
+            if outcome not in {"SUCCESS", "STUCK"}:
                 return 130 if outcome == "CANCELLED" else 1
         return 0 if all(e["status"] == "SUCCESS" for e in state["runs"]) else 1
     finally:
@@ -215,7 +244,7 @@ def resume_state(session, retry_failed):
                     raise BatchError("Retry requires confirmed cleanup of the previous attempt")
             history = entry.get("previous_attempts", []) + [{
                 k: v for k, v in entry.items() if k not in {"configs", "overrides", "previous_attempts"}}]
-            for key in ("attempt", "run_dir", "launcher_pid", "started_at", "finished_at", "completed_round", "reason"):
+            for key in ("attempt", "run_dir", "launcher_pid", "started_at", "finished_at", "completed_round", "reason", "stuck_rounds", "stuck_at_round"):
                 entry.pop(key, None)
             entry.update(status="PENDING", previous_attempts=history)
     return state
@@ -233,11 +262,15 @@ def main(argv=None):
     parser.add_argument("--tpm-image", default="panagiotispapadopoulos/zta-edge-node:latest")
     parser.add_argument("--run-timeout", type=float, default=172800, help="Seconds per experiment including preparation (default: 48 hours)")
     parser.add_argument("--shutdown-timeout", type=float, default=180)
+    parser.add_argument("--stuck-rounds", type=int, default=0,
+                        help="Stop after this many consecutive rolled-back rounds and continue after cleanup (0 disables; saved on resume)")
     parser.add_argument("--smoke-test", action="store_true", help="Explicitly run each entry as two rounds/two clients using the native smoke profile")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--retry-failed", action="store_true", help="On resume, restart unsuccessful entries from round one")
     args = parser.parse_args(argv)
+    if args.stuck_rounds < 0:
+        parser.error("--stuck-rounds must be nonnegative")
     if not args.tpm_image.strip():
         parser.error("--tpm-image must not be empty; supply an image name directly or omit the option")
     if not 1 <= args.workers <= (os.cpu_count() or 1) or not 0 < args.run_timeout < float("inf") or not 0 < args.shutdown_timeout < float("inf"):
@@ -267,7 +300,7 @@ def main(argv=None):
             _, runs = plan_queue(ROOT, args.queue.resolve(), fixed_topology=False)
             if not runs:
                 raise BatchError("Queue contains no experiment configurations")
-            settings = {key: getattr(args, key) for key in ("workers", "tpm_image", "run_timeout", "shutdown_timeout", "smoke_test")}
+            settings = {key: getattr(args, key) for key in ("workers", "tpm_image", "run_timeout", "shutdown_timeout", "smoke_test", "stuck_rounds")}
             state = {"version":1, "runtime":"native-mps", "created_at":stamp(), "queue":str(args.queue.resolve()),
                      "settings":settings, "runs":runs}
             session = destination / "results/native_batch_archives" / (time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8])

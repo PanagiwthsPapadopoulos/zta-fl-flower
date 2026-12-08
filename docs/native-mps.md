@@ -123,8 +123,39 @@ snapshot, status and `launcher.log`. Full native logs and results remain under
 `SUCCESS` requires a zero launcher exit, confirmed cleanup, completed lifecycle,
 the requested final saved round and a nonempty checkpoint. Persisted missing
 responses or client training crashes give `DEGRADED`; security exclusions alone
-do not. The queue stops on any non-success result. It does not change or retry
-training automatically.
+do not. The queue stops on any non-success result except the opt-in `STUCK`
+cutoff below. It does not change or retry training automatically.
+
+### Consecutive rollback cutoff
+
+`--stuck-rounds 20` stops an attempt after 20 consecutive completed rounds
+with explicit global rollback messages. An accepted round breaks the streak;
+low accuracy, SHAP rejection, and authentication incidents alone do not trigger it.
+The runner uses its normal launcher shutdown and requires confirmed cleanup
+before marking the attempt `STUCK` and starting the next configuration.
+Cleanup failure stops the queue. Configured training remains 100 rounds;
+learning, aggregation, rollback thresholds and dataset inputs are unchanged.
+
+The default is `0` (disabled). New batches save the setting; resumes retain
+the saved value. `STUCK` attempts are not silently retried; `--retry-failed`
+explicitly includes them. A batch containing `STUCK` results finishes with a
+nonzero exit code even after processing the remaining queue.
+
+The local `experiments_queue/rerun_mac_b_12` folder links exactly the twelve
+approved rerun configurations (all thirteen frozen cases except Edge-clean
+seed 123, assigned to Mac A). It does not copy or relocate datasets.
+
+```bash
+mkdir -p /Volumes/SSD/ZTA/Reruns/Mac-B-native
+.venv/bin/python scripts/ops/batch_runs_mps.py \
+  --queue experiments_queue/rerun_mac_b_12 --workers 4 \
+  --stuck-rounds 20 --storage-root /Volumes/SSD/ZTA/Reruns/Mac-B-native
+```
+
+Run from the local project with the SSD mounted. Add `--dry-run` to inspect
+the twelve resolved configurations without starting training. Raw data stays
+at the dataset paths configured in the local project; generated artifacts,
+checkpoints, logs and batch archives go under the selected storage root.
 
 ```bash
 # Resume pending entries, preserving successes and recorded settings.
